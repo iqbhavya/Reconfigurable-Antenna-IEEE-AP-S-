@@ -183,11 +183,11 @@ This way, when the ESP reaches my friend, he can directly start with a short tes
 
 ### Next
 
-1. Freeze the experiment protocol, coordinate system, data schema, and metrics.
-2. Create the Team B repository/project structure.
+1. Set up ESP-IDF and prepare the ESP32-C6 CSI firmware and Python logger for my friend.
+2. Confirm room size/grid, transmitter, fixed channel, and obstruction material with my friend.
 3. Download and load H-WILD and make the first CSI amplitude/phase plots.
 4. Ask Team A/C for per-state antenna-pattern data and the switch codebook.
-5. Set up ESP-IDF and prepare the ESP32-C6 CSI firmware and Python logger for my friend.
+5. Create the Team B software project structure.
 
 ### Blocked / waiting
 
@@ -212,8 +212,8 @@ This way, when the ESP reaches my friend, he can directly start with a short tes
 
 Outputs we need:
 
-- Experiment protocol
-- Data schema
+- [x] Experiment protocol version 1.0
+- [x] Data schema defined in the experiment protocol
 - Repository skeleton
 - Dependency checklist
 
@@ -372,4 +372,5 @@ We have to deliver:
 - I added our roadmap till the 31 December 2026 Team B deadline.
 - I connected GitHub and pushed the first version of this roadmap to `docs/team-b-roadmap-timeline.md` on the `main` branch in commit `515b1a63a805bd65b10640f67521e6ec00859fd7`.
 - I rewrote this roadmap in my own voice.
-- I reset GitHub `main` to before both roadmap commits, back to `edd0409e6dac75a95b63a84c4891a8c28e6666b5`, and then decided to commit this roadmap again.
+- I prepared the ESP32-C6 CSI experiment protocol, including the coordinate system, grid options, smoke test, line-of-sight and obstruction datasets, metadata, file naming, quality checks, and data handoff process. I then revised it into formal technical language, keeping it only about the experimental work. Version 1.2 simplifies the experiment to normal CSI/RSSI data from one fixed ESP32-C6 receiver with its inbuilt antenna, with the transmitter moved between positions, measurements first without obstacles and then with an obstacle, and multiple repeated captures at every position.
+- I reset GitHub `main` to before both roadmap commits, back to `edd0409e6dac75a95b63a84c4891a8c28e6666b5`, and then committed this roadmap again in commit `c1e67fd65c6b701f85f44f3a24d483959080a622` with the message `docs: Team B roadmap and timeline`.

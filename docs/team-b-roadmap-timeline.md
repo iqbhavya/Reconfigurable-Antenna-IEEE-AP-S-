@@ -183,7 +183,7 @@ This way, when the ESP reaches my friend, he can directly start with a short tes
 
 ### Next
 
-1. Set up ESP-IDF and prepare the ESP32-C6 CSI firmware and Python logger for my friend.
+1. Build and flash the ESP32-C6 firmware on the physical board and run the 1 m, 3 m, and 5 m smoke test.
 2. Confirm room size/grid, transmitter, fixed channel, and obstruction material with my friend.
 3. Download and load H-WILD and make the first CSI amplitude/phase plots.
 4. Ask Team A/C for per-state antenna-pattern data and the switch codebook.
@@ -225,9 +225,9 @@ Outputs we need:
 - [ ] Load CSI and make amplitude/phase plots.
 - [ ] Implement or reproduce a baseline AoA estimation method.
 - [ ] Calculate angular MAE, median error, and p90 error for different environments.
-- [ ] Set up ESP-IDF.
-- [ ] Write the ESP32-C6 CSI capture firmware skeleton.
-- [ ] Write the Python host logger with session metadata.
+- [ ] Set up ESP-IDF on the machine used to flash the board.
+- [x] Write the ESP32-C6 CSI capture firmware.
+- [x] Write the Python host logger with session metadata.
 
 Outputs we need:
 
@@ -372,5 +372,7 @@ We have to deliver:
 - I added our roadmap till the 31 December 2026 Team B deadline.
 - I connected GitHub and pushed the first version of this roadmap to `docs/team-b-roadmap-timeline.md` on the `main` branch in commit `515b1a63a805bd65b10640f67521e6ec00859fd7`.
 - I rewrote this roadmap in my own voice.
-- I prepared the ESP32-C6 CSI experiment protocol, including the coordinate system, grid options, smoke test, line-of-sight and obstruction datasets, metadata, file naming, quality checks, and data handoff process. I then revised it into formal technical language, keeping it only about the experimental work. Version 1.2 simplifies the experiment to normal CSI/RSSI data from one fixed ESP32-C6 receiver with its inbuilt antenna, with the transmitter moved between positions, measurements first without obstacles and then with an obstacle, and multiple repeated captures at every position.
+- I prepared the ESP32-C6 CSI experiment protocol, including the coordinate system, grid options, smoke test, line-of-sight and obstruction datasets, metadata, file naming, quality checks, and data handoff process. I then revised it into formal technical language, keeping it only about the experimental work. Version 1.2 simplifies the experiment to normal CSI/RSSI data from one fixed ESP32-C6 receiver with its inbuilt antenna, with the transmitter moved between positions, measurements first without obstacles and then with an obstacle, and multiple repeated captures at every position. I committed the protocol and updated roadmap to GitHub in commit `f15e84ce878265c816fc3dc54d095cc9d638ec60` with the message `docs: add ESP32 CSI experiment protocol`.
+- I made a simple 3-slide PPT explaining the experiment setup, data-collection steps, and rules/checklist.
+- I prepared the ESP32-C6 CSI firmware and Python host logger. The firmware connects to the transmitter hotspot/router, requests HT20 legacy/HT CSI, pings the gateway every 50 ms, and streams raw CSI/RSSI packet metadata over USB serial. The logger labels captures, saves raw packet CSV files and `metadata.csv`, and flags captures below 200 valid packets. I tested the logger with simulated CSI data; the firmware still needs to be built, flashed, and smoke-tested on the physical board.
 - I reset GitHub `main` to before both roadmap commits, back to `edd0409e6dac75a95b63a84c4891a8c28e6666b5`, and then committed this roadmap again in commit `c1e67fd65c6b701f85f44f3a24d483959080a622` with the message `docs: Team B roadmap and timeline`.

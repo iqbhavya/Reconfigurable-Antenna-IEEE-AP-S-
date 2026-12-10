@@ -1,6 +1,6 @@
 # IEEE AP-S Team B Roadmap and Timeline
 
-Last updated: 9 December 2026
+Last updated: 10 December 2026
 
 ## Our project
 
@@ -185,9 +185,9 @@ This way, when the ESP reaches my friend, he can directly start with a short tes
 
 1. Build and flash the ESP32-C6 firmware on the physical board and run the 1 m, 3 m, and 5 m smoke test.
 2. Confirm room size/grid, transmitter, fixed channel, and obstruction material with my friend.
-3. Download and load H-WILD and make the first CSI amplitude/phase plots.
-4. Ask Team A/C for per-state antenna-pattern data and the switch codebook.
-5. Create the Team B software project structure.
+3. Run the CSI analysis pipeline on the smoke-test captures as soon as they arrive.
+4. Download and load H-WILD and make the first public-data CSI amplitude/phase plots.
+5. Ask Team A/C for per-state antenna-pattern data and the switch codebook.
 
 ### Blocked / waiting
 
@@ -375,4 +375,9 @@ We have to deliver:
 - I prepared the ESP32-C6 CSI experiment protocol, including the coordinate system, grid options, smoke test, line-of-sight and obstruction datasets, metadata, file naming, quality checks, and data handoff process. I then revised it into formal technical language, keeping it only about the experimental work. Version 1.2 simplifies the experiment to normal CSI/RSSI data from one fixed ESP32-C6 receiver with its inbuilt antenna, with the transmitter moved between positions, measurements first without obstacles and then with an obstacle, and multiple repeated captures at every position. I committed the protocol and updated roadmap to GitHub in commit `f15e84ce878265c816fc3dc54d095cc9d638ec60` with the message `docs: add ESP32 CSI experiment protocol`.
 - I made a simple 3-slide PPT explaining the experiment setup, data-collection steps, and rules/checklist.
 - I prepared the ESP32-C6 CSI firmware and Python host logger. The firmware connects to the transmitter hotspot/router, requests HT20 legacy/HT CSI, pings the gateway every 50 ms, and streams raw CSI/RSSI packet metadata over USB serial. The logger labels captures, saves raw packet CSV files and `metadata.csv`, and flags captures below 200 valid packets. I tested the logger with simulated CSI data; the firmware still needs to be built, flashed, and smoke-tested on the physical board.
+- I committed the firmware, logger, tests, setup guide, and updated roadmap to GitHub in commit `aa8465e12c19dd79ae5ec961056452510e046519` with the message `feat: add ESP32-C6 CSI firmware and data logger`.
 - I reset GitHub `main` to before both roadmap commits, back to `edd0409e6dac75a95b63a84c4891a8c28e6666b5`, and then committed this roadmap again in commit `c1e67fd65c6b701f85f44f3a24d483959080a622` with the message `docs: Team B roadmap and timeline`.
+
+### 10 December 2026
+
+- I built the CSI analysis pipeline for the logger CSV format. It validates captures, summarises RSSI/CSI by capture and position, checks repeatability, compares matched without-/with-obstacle positions, runs an RSSI log-distance baseline with leave-one-position-out validation, runs a CSI fingerprint baseline with leave-one-repeat-out validation, and generates proposal-ready plots plus a Markdown report. I tested it on a simulated 36-capture dataset; real smoke-test data is still pending.

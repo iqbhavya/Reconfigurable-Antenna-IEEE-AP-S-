@@ -68,8 +68,12 @@ STATUS_JSON:{"type":"status","state":"connected",...}
 
 CSI packets are then streamed as lines beginning with `CSI_JSON:`. The
 firmware pings the gateway every 50 ms by default, targeting approximately
-20 packets per second. Stop the monitor before starting the Python logger,
-because only one program can normally open the serial port.
+20 packets per second. The serial link runs at **921600 baud** (set in
+`sdkconfig.defaults` and matching the logger default): each CSI JSON line is
+roughly 0.8–1.3 KB, so the usual 115200 baud cannot carry 20 packets per
+second and would silently drop packets. If the monitor shows garbled output,
+check that it is also using 921600 baud. Stop the monitor before starting the
+Python logger, because only one program can normally open the serial port.
 
 ## 3. Install and test the logger
 

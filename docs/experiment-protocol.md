@@ -1,7 +1,7 @@
 # ESP32-C6 CSI Experiment Protocol
 
-**Version:** 1.2  
-**Date:** 9 December 2026  
+**Version:** 1.3  
+**Date:** 18 December 2026  
 **Project:** IEEE AP-S Reconfigurable Antenna — Team B  
 **Subject:** Preliminary Wi-Fi CSI and RSSI data collection
 
@@ -16,8 +16,9 @@ The objectives are to:
 3. Collect multiple packets and repeated measurements at every position.
 4. Evaluate measurement repeatability.
 5. Generate a labelled dataset for CSI preprocessing and preliminary direction/distance analysis.
+6. Evaluate, in a project-aligned geometry, CSI/RSSI acquisition with the transmitter below a fixed mixed-object arrangement and the receiver above it, including a second known receiver position for two-position fusion analysis.
 
-The ESP32-C6 is a preliminary measurement platform and is not part of the final antenna hardware. Results from this experiment shall not be represented as validation of the reconfigurable antenna or its metasurface states.
+The ESP32-C6 is a preliminary measurement platform and is not part of the final antenna hardware. Results from this experiment shall not be represented as validation of the reconfigurable antenna, its D11 metasurface states (W01-W08), or final localization accuracy. Phase 3 evaluates acquisition, obstruction effect, and two-position fusion only.
 
 ## 2. Experimental Setup
 
@@ -26,7 +27,7 @@ The ESP32-C6 is a preliminary measurement platform and is not part of the final 
 - One ESP32-C6-WROOM-1-N8 development board shall be used as the receiver.
 - The receiver shall use its inbuilt PCB antenna.
 - No external antenna or additional receiver shall be used in this experiment.
-- The receiver shall remain fixed at one position throughout data collection.
+- The receiver shall remain fixed at one position throughout Phases 1 and 2. In Phase 3 it shall be placed above the transmitter line facing downward, and moved once to a second known position as specified in Section 5.3.
 - Receiver orientation, height, support, and USB cable route shall remain unchanged.
 
 ### 2.2 Transmitter
@@ -123,8 +124,9 @@ Data shall be collected in the following order:
 
 1. **Phase 1:** Measurements without obstacles
 2. **Phase 2:** Measurements with an obstruction
+3. **Phase 3:** Project-aligned mixed-object test with the receiver above and the transmitter below
 
-The receiver shall not be moved between phases.
+The receiver shall not be moved during Phases 1 and 2.
 
 ### 5.1 Phase 1: Without Obstacles
 
@@ -180,15 +182,42 @@ Where practical, the obstruction shall be placed approximately midway between th
 
 Capture duration, settling time, and packet-count requirements shall match Phase 1.
 
+### 5.3 Phase 3: Project-Aligned Mixed-Object Test
+
+Phase 3 approximates the final system geometry without representing the final antenna: the receiver is mounted above, facing downward as far as practical, and the transmitter is placed below it. No XY grid shall be used.
+
+Geometry and positions:
+
+- Transmitter positions form a single line along X: `-1, -0.5, 0, +0.5, +1 m`, relative to the receiver reference position at `x = 0`.
+- Vertical separation between receiver and transmitter shall be fixed, nominally 1.0 m, and recorded for every capture.
+- Transmitter orientation shall remain fixed at every position.
+- Repeats: 3 captures at every transmitter position.
+- Settling time, capture duration, and packet-count requirements shall match Phase 1.
+
+Phase 3 shall be collected in three parts, in order:
+
+1. **Uncovered control line** (condition `phase3_control`): the five transmitter positions with no objects covering the transmitter, receiver at `x = 0`. Total: 15 captures.
+2. **Mixed-object line** (condition `phase3_mixed_objects`): the same five positions with the transmitter covered by a fixed arrangement of mixed objects, receiver at `x = 0`. Total: 15 captures.
+3. **Second receiver position** (condition `phase3_mixed_objects`): the mixed-object line repeated with the receiver shifted to `x = +1 m`, transmitter positions and mixed-object arrangement unchanged. Total: 15 captures.
+
+Mixed-object arrangement requirements:
+
+- The same objects and arrangement shall be used for all mixed-object captures. The arrangement shall not be rebuilt between captures.
+- The objects used, approximate layer thickness, coverage dimensions, and coverage position relative to the transmitter shall be recorded in metadata.
+- The arrangement shall be photographed from above and from the side before collection.
+- Objects shall be stable and shall not rest directly on the transmitter in a way that changes its orientation or blocks ventilation/power connection.
+
+Claim boundary: Phase 3 evaluates CSI/RSSI acquisition under a mixed-object obstruction and whether measurements from two known receiver positions improve position estimation or reduce uncertainty. A single inbuilt-antenna receiver cannot test metasurface state switching; Phase 3 results shall not be represented as validation of the D11 states W01-W08, the final antenna, or final through-debris localization accuracy.
+
 ## 6. Initial Verification Capture
 
 Before the main dataset, three verification captures shall be recorded without obstacles:
 
 | Capture | Polar-grid position | Cartesian-grid position | Duration |
 |---|---|---|---:|
-| Verification 1 | 1 m, 0° | `(0, 1) m` | 30 s |
-| Verification 2 | 3 m, 0° | `(0, 3) m` | 30 s |
-| Verification 3 | 5 m, 0° | `(0, 5) m` | 30 s |
+| Verification 1 | 1 m, 0° | `(0, 1) m` | 20 s |
+| Verification 2 | 3 m, 0° | `(0, 3) m` | 20 s |
+| Verification 3 | 5 m, 0° | `(0, 5) m` | 20 s |
 
 The verification captures shall confirm:
 
@@ -209,7 +238,7 @@ The following procedure shall be followed for every capture:
 1. Verify the capture identifier and target transmitter position.
 2. Move the transmitter to the marked position.
 3. Verify distance, angle or Cartesian coordinates, height, and orientation.
-4. Verify obstruction absence in Phase 1 or obstruction placement in Phase 2.
+4. Verify obstruction absence in Phase 1 and the Phase 3 control line, obstruction placement in Phase 2, or the unchanged mixed-object arrangement and receiver X position in Phase 3.
 5. Clear personnel from the direct transmitter-receiver path.
 6. Wait 5 seconds.
 7. Start capture.
@@ -229,7 +258,9 @@ Metadata shall be recorded for every capture:
 - Capture identifier
 - Date, start time, and timezone
 - Grid type
-- Condition: `without_obstacle` or `with_obstacle`
+- Condition: `without_obstacle`, `with_obstacle`, `phase3_control`, or `phase3_mixed_objects`
+- Phase: `phase1`, `phase2`, or `phase3`, derived from the condition
+- Receiver X position and vertical separation (Phase 3)
 - Repeat number
 - Target and actual transmitter coordinates
 - Transmitter distance and angle
@@ -280,6 +311,13 @@ Cartesian-grid files shall use:
 YYYYMMDD_session01_without_obstacle_x+1p0_y3p0_r01.csv
 ```
 
+Phase 3 files shall include the transmitter X position and receiver X position:
+
+```text
+YYYYMMDD_session01_phase3_control_x-0p5_y+0p0_rx+0p0_r01.csv
+YYYYMMDD_session01_phase3_mixed_objects_x-0p5_y+0p0_rx+1p0_r02.csv
+```
+
 File-naming rules:
 
 1. `p` shall replace the decimal point.
@@ -296,7 +334,7 @@ The following photographs shall be recorded:
 2. Receiver orientation and forward-direction marker
 3. Transmitter orientation
 4. Representative transmitter position with distance measurement visible
-5. Obstruction arrangement
+5. Obstruction arrangement, including the Phase 3 mixed-object arrangement from above and from the side
 6. Any setup deviation
 
 Photographs shall not contain Wi-Fi credentials or unrelated private information.
@@ -353,7 +391,8 @@ Dataset analysis shall include:
 7. Preliminary direction and distance estimation
 8. Error reporting using mean absolute error, median error, and 90th-percentile error
 9. Separate reporting for without-obstacle and with-obstacle conditions
-10. Documentation of invalid captures and failure cases
+10. Phase 3 comparison of uncovered control versus mixed-object coverage, and single-receiver-position versus two-receiver-position fusion
+11. Documentation of invalid captures and failure cases
 
 ## 15. Limitations
 
@@ -363,6 +402,7 @@ Dataset analysis shall include:
 4. ESP32-C6 CSI scaling, phase offsets, packet format, and antenna response may differ from the final receiver.
 5. Algorithms developed with this dataset require recalibration on final hardware.
 6. Preliminary obstructed-path results shall not be represented as validated through-debris localization performance.
+7. Phase 3 uses one inbuilt antenna and therefore cannot test D11 metasurface state switching (W01-W08) or final antenna accuracy; it evaluates acquisition, mixed-object obstruction effect, and two-position fusion only.
 
 ## 16. Revision History
 
@@ -371,3 +411,4 @@ Dataset analysis shall include:
 | 1.0 | 9 December 2026 | Initial experiment protocol |
 | 1.1 | 9 December 2026 | Revised into formal technical language |
 | 1.2 | 9 December 2026 | Simplified to one fixed ESP32-C6 receiver with inbuilt antenna, moved transmitter, without-obstacle measurements followed by with-obstacle measurements, and repeated captures |
+| 1.3 | 18 December 2026 | Added Phase 3 project-aligned mixed-object test: receiver above facing downward, transmitter below on a single X line (no XY grid), uncovered control line, fixed mixed-object arrangement, and second receiver position shifted +1 m in X |

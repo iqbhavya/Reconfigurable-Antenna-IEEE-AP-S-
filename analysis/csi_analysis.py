@@ -22,6 +22,25 @@ from typing import Iterable, Optional
 import numpy as np
 
 
+PHASE3_CONDITIONS = {"phase3_control", "phase3_mixed_objects"}
+PHASE_BY_CONDITION = {
+    "without_obstacle": "phase1",
+    "with_obstacle": "phase2",
+    "phase3_control": "phase3",
+    "phase3_mixed_objects": "phase3",
+}
+# Protocol v1.3, Section 5.3: single transmitter line, receiver at x=0 then
+# shifted to x=+1 m.
+PHASE3_TX_X_M = (-1.0, -0.5, 0.0, 0.5, 1.0)
+PHASE3_RECEIVER_X_M = (0.0, 1.0)
+PHASE3_CLAIM_BOUNDARY = (
+    "Phase 3 evaluates CSI/RSSI acquisition, mixed-object obstruction "
+    "effect, and measurements from two known receiver positions only. It "
+    "does not validate the D11 metasurface states (W01-W08), the final "
+    "antenna, or through-debris localization accuracy."
+)
+
+
 def parse_float(value, default=np.nan):
     try:
         if value in ("", None):
@@ -78,13 +97,35 @@ def error_metrics(errors: Iterable[float]) -> dict:
     }
 
 
+def _rounded(value, digits: int, default: float = 0.0) -> float:
+    """Round a possibly-missing coordinate for use in a grouping key."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return round(number, digits) if math.isfinite(number) else default
+
+
+def receiver_x_m(capture: dict) -> float:
+    """Receiver X position; Phase 1/2 metadata leaves it blank, meaning 0."""
+    return _rounded(capture.get("receiver_x_m"), 3, default=0.0)
+
+
 def position_key(capture: dict) -> tuple:
+    # Receiver position and vertical separation are part of the geometry:
+    # Phase 3 repeats the same transmitter line from a second receiver
+    # position, and those captures must never merge with the first position
+    # in position summaries or fingerprint centroids. Phase 1/2 captures
+    # have no receiver_x_m / vertical_separation_m, so both default to 0
+    # and their grouping is unchanged.
     return (
         capture["condition"],
-        round(capture["distance_m"], 3),
-        round(capture["angle_deg"], 2),
-        round(capture["x_m"], 3),
-        round(capture["y_m"], 3),
+        _rounded(capture.get("distance_m"), 3),
+        _rounded(capture.get("angle_deg"), 2),
+        _rounded(capture.get("x_m"), 3),
+        _rounded(capture.get("y_m"), 3),
+        receiver_x_m(capture),
+        _rounded(capture.get("vertical_separation_m"), 3),
     )
 
 
@@ -100,16 +141,28 @@ def load_dataset(data_dir: Path) -> list[dict]:
     for metadata in metadata_rows:
         raw_name = metadata.get("raw_data_file", "")
         raw_path = data_dir / raw_name
+        condition = metadata.get("condition", "")
         capture = {
             "capture_id": metadata.get("capture_id", Path(raw_name).stem),
+            "protocol_version": metadata.get("protocol_version", ""),
             "session_id": metadata.get("session_id", ""),
             "grid": metadata.get("grid", ""),
-            "condition": metadata.get("condition", ""),
+            "condition": condition,
+            "phase": metadata.get("phase", "")
+                     or PHASE_BY_CONDITION.get(condition, ""),
             "repeat": parse_int(metadata.get("repeat")),
             "distance_m": parse_float(metadata.get("distance_m")),
             "angle_deg": parse_float(metadata.get("angle_deg")),
             "x_m": parse_float(metadata.get("x_m")),
             "y_m": parse_float(metadata.get("y_m")),
+            # Blank for Phase 1/2, where the receiver never moves from x=0.
+            "receiver_x_m": parse_float(metadata.get("receiver_x_m"),
+                                        default=0.0),
+            "vertical_separation_m": parse_float(
+                metadata.get("vertical_separation_m")),
+            "capture_duration_s": parse_float(
+                metadata.get("capture_duration_s")),
+            "ping_interval_ms": parse_float(metadata.get("ping_interval_ms")),
             "channel": parse_int(metadata.get("channel"), default=-1),
             "bssid": metadata.get("bssid", "").lower(),
             "valid": parse_bool(metadata.get("valid")),
@@ -180,19 +233,39 @@ def summarise_capture(capture: dict) -> dict:
     channels = Counter(packet["channel"] for packet in packets)
     source_macs = Counter(packet["source_mac"] for packet in packets if packet["source_mac"])
 
+    # Packet yield against the nominal ping rate, when the metadata records
+    # both capture duration and ping interval (protocol target ~20 pkt/s).
+    expected_packets = None
+    duration = capture.get("capture_duration_s")
+    ping_ms = capture.get("ping_interval_ms")
+    if duration and ping_ms and math.isfinite(duration) and math.isfinite(ping_ms) \
+            and duration > 0 and ping_ms > 0:
+        expected_packets = duration * 1000.0 / ping_ms
+
     summary = {
         "capture_id": capture["capture_id"],
+        "protocol_version": capture.get("protocol_version", ""),
         "session_id": capture["session_id"],
         "grid": capture["grid"],
         "condition": capture["condition"],
+        "phase": capture.get("phase", ""),
         "repeat": capture["repeat"],
         "distance_m": capture["distance_m"],
         "angle_deg": capture["angle_deg"],
         "x_m": capture["x_m"],
         "y_m": capture["y_m"],
+        "receiver_x_m": receiver_x_m(capture),
+        "vertical_separation_m": capture.get("vertical_separation_m"),
+        "capture_duration_s": duration,
         "valid": capture["valid"],
         "packet_count": len(packets),
         "usable_csi_packets": len(usable),
+        "usable_fraction": (len(usable) / len(packets)) if packets else None,
+        "expected_packets": expected_packets,
+        "packet_yield": (len(packets) / expected_packets
+                         if expected_packets else None),
+        "usable_packet_yield": (len(usable) / expected_packets
+                                if expected_packets else None),
         "csi_length_mode": mode_length,
         "csi_length_counts": dict(sorted(length_counts.items())),
         "rssi": finite_stats(rssi),
@@ -282,6 +355,28 @@ def validate_dataset(captures: list[dict], summaries: list[dict]) -> dict:
             issues.append(
                 f"{summary['capture_id']}: firmware reported "
                 f"{summary['dropped_packets_reported']} dropped packets.")
+        if summary["condition"] in PHASE3_CONDITIONS:
+            metadata = capture.get("metadata", {})
+            if not str(metadata.get("receiver_x_m", "")).strip():
+                issues.append(
+                    f"{summary['capture_id']}: Phase 3 capture has no "
+                    "receiver_x_m in metadata (assumed 0).")
+            if not str(metadata.get("vertical_separation_m", "")).strip():
+                issues.append(
+                    f"{summary['capture_id']}: Phase 3 capture has no "
+                    "vertical_separation_m in metadata.")
+            if not any(abs(summary["x_m"] - tx_x) < 1e-6
+                       for tx_x in PHASE3_TX_X_M):
+                issues.append(
+                    f"{summary['capture_id']}: Phase 3 transmitter x="
+                    f"{summary['x_m']} m is not on the protocol line "
+                    f"{list(PHASE3_TX_X_M)} m.")
+            if not any(abs(summary["receiver_x_m"] - rx_x) < 1e-6
+                       for rx_x in PHASE3_RECEIVER_X_M):
+                issues.append(
+                    f"{summary['capture_id']}: Phase 3 receiver x="
+                    f"{summary['receiver_x_m']} m is not a protocol "
+                    f"receiver position {list(PHASE3_RECEIVER_X_M)} m.")
 
         channels.update(summary["channels"])
         bssids.update(summary["source_macs"])
@@ -294,6 +389,9 @@ def validate_dataset(captures: list[dict], summaries: list[dict]) -> dict:
         "invalid_capture_count": sum(1 for summary in summaries if not summary["valid"]),
         "total_packets": sum(summary["packet_count"] for summary in summaries),
         "conditions": dict(Counter(summary["condition"] for summary in summaries)),
+        "phases": dict(Counter(summary.get("phase", "") for summary in summaries)),
+        "receiver_x_positions_m": sorted(
+            {summary["receiver_x_m"] for summary in summaries}),
         "packet_channels": dict(channels),
         "source_macs": dict(bssids),
         "csi_length_modes": {str(k): v for k, v in sorted(csi_lengths.items())},
@@ -308,20 +406,37 @@ def position_summaries(summaries: list[dict]) -> list[dict]:
 
     rows = []
     for key, group in sorted(groups.items()):
-        condition, distance, angle, x_m, y_m = key
+        condition, distance, angle, x_m, y_m, rx_x, _vertical_key = key
         rssi_means = [item["rssi"]["mean"] for item in group
                       if item["rssi"]["mean"] is not None]
         amplitudes = [item["mean_csi_amplitude"] for item in group
                       if item["mean_csi_amplitude"] is not None]
+        verticals = [item["vertical_separation_m"] for item in group
+                     if item.get("vertical_separation_m") is not None
+                     and math.isfinite(item["vertical_separation_m"])]
+        yields = [item["packet_yield"] for item in group
+                  if item.get("packet_yield") is not None]
+        total_packets = sum(item["packet_count"] for item in group)
+        total_usable = sum(item["usable_csi_packets"] for item in group)
         rows.append({
             "condition": condition,
+            "phase": group[0].get("phase", ""),
             "distance_m": distance,
             "angle_deg": angle,
             "x_m": x_m,
             "y_m": y_m,
+            "receiver_x_m": rx_x,
+            "vertical_separation_m": (
+                float(np.mean(verticals)) if verticals else None),
             "captures": len(group),
             "valid_captures": sum(1 for item in group if item["valid"]),
-            "total_packets": sum(item["packet_count"] for item in group),
+            "total_packets": total_packets,
+            "total_usable_csi_packets": total_usable,
+            "mean_packets_per_capture": total_packets / len(group),
+            "mean_usable_packets_per_capture": total_usable / len(group),
+            "usable_fraction": (
+                total_usable / total_packets if total_packets else None),
+            "mean_packet_yield": float(np.mean(yields)) if yields else None,
             "rssi_mean_dbm": float(np.mean(rssi_means)) if rssi_means else None,
             "rssi_repeat_std_db": float(np.std(rssi_means)) if len(rssi_means) > 1 else 0.0,
             "mean_csi_amplitude": float(np.mean(amplitudes)) if amplitudes else None,
@@ -433,6 +548,7 @@ def fingerprint_baseline(summaries: list[dict]) -> dict:
             continue
 
         angle_errors, distance_errors, position_errors = [], [], []
+        tx_x_errors = []
         exact = 0
         rows = []
         for test in condition_captures:
@@ -452,23 +568,36 @@ def fingerprint_baseline(summaries: list[dict]) -> dict:
                 key=lambda key: float(np.linalg.norm(
                     test["feature_vector"] - centroids[key])),
             )
-            _, pred_distance, pred_angle, pred_x, pred_y = predicted_key
+            # The key includes receiver position, so a Phase 3 capture from
+            # the second receiver position is a distinct fingerprint class
+            # from the same transmitter position at the first receiver.
+            (_, pred_distance, pred_angle, pred_x, pred_y,
+             pred_receiver_x, _pred_vertical) = predicted_key
             angle_error = pred_angle - test["angle_deg"]
             distance_error = pred_distance - test["distance_m"]
             position_error = math.hypot(pred_x - test["x_m"], pred_y - test["y_m"])
+            tx_x_error = pred_x - test["x_m"]
             angle_errors.append(angle_error)
             distance_errors.append(distance_error)
             position_errors.append(position_error)
+            tx_x_errors.append(tx_x_error)
             exact += int(predicted_key == test_key)
             rows.append({
                 "capture_id": test["capture_id"],
                 "actual_distance_m": test["distance_m"],
                 "actual_angle_deg": test["angle_deg"],
+                "actual_x_m": test["x_m"],
+                "actual_y_m": test["y_m"],
+                "actual_receiver_x_m": receiver_x_m(test),
                 "predicted_distance_m": pred_distance,
                 "predicted_angle_deg": pred_angle,
+                "predicted_x_m": pred_x,
+                "predicted_y_m": pred_y,
+                "predicted_receiver_x_m": pred_receiver_x,
                 "angle_error_deg": angle_error,
                 "distance_error_m": distance_error,
                 "position_error_m": position_error,
+                "tx_x_error_m": tx_x_error,
                 "exact_position": predicted_key == test_key,
             })
 
@@ -483,6 +612,9 @@ def fingerprint_baseline(summaries: list[dict]) -> dict:
             "angle_error_deg": error_metrics(angle_errors),
             "distance_error_m": error_metrics(distance_errors),
             "position_error_m": error_metrics(position_errors),
+            # For Phase 3 the transmitter moves on one X line and the
+            # derived angle/distance are not meaningful; TX X error is.
+            "tx_x_error_m": error_metrics(tx_x_errors),
             "rows": rows,
             "note": "Leave-one-repeat-out nearest-centroid fingerprinting. "
                     "This tests repeatability at known positions, not unseen-position "
@@ -494,14 +626,16 @@ def fingerprint_baseline(summaries: list[dict]) -> dict:
 
 def obstacle_comparison(positions: list[dict]) -> list[dict]:
     without = {
-        (row["distance_m"], row["angle_deg"], row["x_m"], row["y_m"]): row
+        (row["distance_m"], row["angle_deg"], row["x_m"], row["y_m"],
+         row.get("receiver_x_m", 0.0)): row
         for row in positions if row["condition"] == "without_obstacle"
     }
     rows = []
     for row in positions:
         if row["condition"] != "with_obstacle":
             continue
-        key = (row["distance_m"], row["angle_deg"], row["x_m"], row["y_m"])
+        key = (row["distance_m"], row["angle_deg"], row["x_m"], row["y_m"],
+               row.get("receiver_x_m", 0.0))
         base = without.get(key)
         if base is None:
             continue
@@ -510,6 +644,7 @@ def obstacle_comparison(positions: list[dict]) -> list[dict]:
             "angle_deg": row["angle_deg"],
             "x_m": row["x_m"],
             "y_m": row["y_m"],
+            "receiver_x_m": row.get("receiver_x_m", 0.0),
             "rssi_without_dbm": base["rssi_mean_dbm"],
             "rssi_with_dbm": row["rssi_mean_dbm"],
             "rssi_delta_db": (
@@ -527,6 +662,181 @@ def obstacle_comparison(positions: list[dict]) -> list[dict]:
     return rows
 
 
+def _comparison_row(comparison_type: str, reference: dict,
+                    comparison: dict) -> dict:
+    """One matched-position comparison row (Phase 3)."""
+    def delta(field):
+        ref, comp = reference.get(field), comparison.get(field)
+        return comp - ref if ref is not None and comp is not None else None
+
+    def ratio(field):
+        ref, comp = reference.get(field), comparison.get(field)
+        return comp / ref if ref and comp is not None else None
+
+    return {
+        "comparison_type": comparison_type,
+        "tx_x_m": comparison["x_m"],
+        "tx_y_m": comparison["y_m"],
+        "vertical_separation_m": comparison.get("vertical_separation_m"),
+        "reference_condition": reference["condition"],
+        "comparison_condition": comparison["condition"],
+        "reference_receiver_x_m": reference.get("receiver_x_m", 0.0),
+        "comparison_receiver_x_m": comparison.get("receiver_x_m", 0.0),
+        "reference_captures": reference["captures"],
+        "comparison_captures": comparison["captures"],
+        "rssi_reference_dbm": reference.get("rssi_mean_dbm"),
+        "rssi_comparison_dbm": comparison.get("rssi_mean_dbm"),
+        "rssi_delta_db": delta("rssi_mean_dbm"),
+        "amplitude_reference": reference.get("mean_csi_amplitude"),
+        "amplitude_comparison": comparison.get("mean_csi_amplitude"),
+        "amplitude_ratio": ratio("mean_csi_amplitude"),
+        "packets_per_capture_reference":
+            reference.get("mean_packets_per_capture"),
+        "packets_per_capture_comparison":
+            comparison.get("mean_packets_per_capture"),
+        "packet_count_ratio": ratio("mean_packets_per_capture"),
+        "packet_yield_reference": reference.get("mean_packet_yield"),
+        "packet_yield_comparison": comparison.get("mean_packet_yield"),
+        "packet_yield_ratio": ratio("mean_packet_yield"),
+        "usable_fraction_reference": reference.get("usable_fraction"),
+        "usable_fraction_comparison": comparison.get("usable_fraction"),
+        "usable_fraction_delta": delta("usable_fraction"),
+    }
+
+
+def _phase3_match_key(row: dict) -> tuple:
+    # Matched geometry: same transmitter position and same vertical
+    # separation. Receiver position is matched separately by the caller.
+    return (
+        _rounded(row.get("x_m"), 3),
+        _rounded(row.get("y_m"), 3),
+        _rounded(row.get("vertical_separation_m"), 3),
+    )
+
+
+def phase3_comparison(positions: list[dict],
+                      summaries: Optional[list[dict]] = None) -> dict:
+    """Phase 3 (protocol v1.3) matched comparisons.
+
+    1. control_vs_mixed: phase3_mixed_objects vs phase3_control at the same
+       transmitter X, same receiver position, same vertical separation.
+       Per protocol the control line exists only at receiver x=0, so this
+       isolates the mixed-object obstruction effect at that position.
+    2. receiver_position: each Phase 3 condition repeated from a second
+       receiver position (per protocol phase3_mixed_objects at x=+1 m)
+       vs the same condition/transmitter X at the reference receiver
+       position (lowest receiver X present). This is the two-position
+       comparison; it does not by itself isolate obstruction at the
+       second position, where there is no control line.
+    """
+    if summaries is not None:
+        # Like the baselines, comparisons use valid captures only; the
+        # position summaries passed in aggregate every capture.
+        positions = position_summaries([
+            summary for summary in summaries
+            if summary["valid"]
+            and summary["condition"] in PHASE3_CONDITIONS])
+    phase3 = [row for row in positions
+              if row["condition"] in PHASE3_CONDITIONS]
+    if not phase3:
+        return {
+            "available": False,
+            "reason": "No Phase 3 captures (phase3_control / "
+                      "phase3_mixed_objects) in this dataset.",
+            "control_vs_mixed": [],
+            "receiver_position": [],
+            "rows": [],
+            "aggregate": {},
+            "note": PHASE3_CLAIM_BOUNDARY,
+        }
+
+    control = {
+        (_phase3_match_key(row), row.get("receiver_x_m", 0.0)): row
+        for row in phase3 if row["condition"] == "phase3_control"
+    }
+    control_vs_mixed = []
+    for row in sorted(
+            (r for r in phase3 if r["condition"] == "phase3_mixed_objects"),
+            key=lambda r: (r.get("receiver_x_m", 0.0), r["x_m"])):
+        base = control.get(
+            (_phase3_match_key(row), row.get("receiver_x_m", 0.0)))
+        if base is not None:
+            control_vs_mixed.append(
+                _comparison_row("control_vs_mixed", base, row))
+
+    receiver_position = []
+    for condition in sorted({row["condition"] for row in phase3}):
+        condition_rows = [r for r in phase3 if r["condition"] == condition]
+        receiver_positions = sorted(
+            {r.get("receiver_x_m", 0.0) for r in condition_rows})
+        if len(receiver_positions) < 2:
+            continue
+        reference_rx = receiver_positions[0]
+        reference = {
+            _phase3_match_key(row): row for row in condition_rows
+            if row.get("receiver_x_m", 0.0) == reference_rx
+        }
+        for row in sorted(
+                (r for r in condition_rows
+                 if r.get("receiver_x_m", 0.0) != reference_rx),
+                key=lambda r: (r.get("receiver_x_m", 0.0), r["x_m"])):
+            base = reference.get(_phase3_match_key(row))
+            if base is not None:
+                receiver_position.append(
+                    _comparison_row("receiver_position", base, row))
+
+    def aggregate(rows: list[dict]) -> dict:
+        if not rows:
+            return {"matched_positions": 0}
+        return {
+            "matched_positions": len(rows),
+            "rssi_delta_db": finite_stats(
+                row["rssi_delta_db"] for row in rows
+                if row["rssi_delta_db"] is not None),
+            "amplitude_ratio": finite_stats(
+                row["amplitude_ratio"] for row in rows
+                if row["amplitude_ratio"] is not None),
+            "packet_count_ratio": finite_stats(
+                row["packet_count_ratio"] for row in rows
+                if row["packet_count_ratio"] is not None),
+            "packet_yield_ratio": finite_stats(
+                row["packet_yield_ratio"] for row in rows
+                if row["packet_yield_ratio"] is not None),
+        }
+
+    rows = control_vs_mixed + receiver_position
+    return {
+        "available": bool(rows),
+        "reason": ("" if rows else
+                   "Phase 3 captures present but no matched control/mixed "
+                   "or second-receiver-position positions yet."),
+        "tx_x_positions_m": sorted({row["x_m"] for row in phase3}),
+        "receiver_x_positions_m": sorted(
+            {row.get("receiver_x_m", 0.0) for row in phase3}),
+        "vertical_separations_m": sorted(
+            {row["vertical_separation_m"] for row in phase3
+             if row.get("vertical_separation_m") is not None}),
+        "captures_by_condition_receiver": {
+            f"{condition}@rx{rx_x:+.1f}": sum(
+                row["captures"] for row in phase3
+                if row["condition"] == condition
+                and row.get("receiver_x_m", 0.0) == rx_x)
+            for condition in sorted({r["condition"] for r in phase3})
+            for rx_x in sorted({r.get("receiver_x_m", 0.0) for r in phase3})
+            if any(r["condition"] == condition
+                   and r.get("receiver_x_m", 0.0) == rx_x for r in phase3)
+        },
+        "control_vs_mixed": control_vs_mixed,
+        "receiver_position": receiver_position,
+        "rows": rows,
+        "aggregate": {
+            "control_vs_mixed": aggregate(control_vs_mixed),
+            "receiver_position": aggregate(receiver_position),
+        },
+        "note": PHASE3_CLAIM_BOUNDARY,
+    }
+
+
 def public_summary(summary: dict) -> dict:
     return {
         key: value for key, value in summary.items()
@@ -541,6 +851,8 @@ def write_csv(path: Path, rows: list[dict], fields: list[str]) -> None:
         for row in rows:
             writer.writerow({
                 field: json.dumps(row[field]) if isinstance(row.get(field), (dict, list))
+                else "" if isinstance(row.get(field), float)
+                and not math.isfinite(row[field])
                 else row.get(field, "")
                 for field in fields
             })
@@ -548,7 +860,8 @@ def write_csv(path: Path, rows: list[dict], fields: list[str]) -> None:
 
 def make_plots(summaries: list[dict], positions: list[dict],
                obstacle_rows: list[dict], rssi_baseline: dict,
-               output_dir: Path) -> list[str]:
+               output_dir: Path,
+               phase3: Optional[dict] = None) -> list[str]:
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -557,13 +870,17 @@ def make_plots(summaries: list[dict], positions: list[dict],
         return []
 
     valid = [summary for summary in summaries if summary["valid"]]
+    # Phase 3 distance_m/angle_deg are derived from the X line (|x|, +/-90
+    # degrees) and are not comparable with the Phase 1/2 polar geometry;
+    # Phase 3 gets its own plot below.
+    valid_polar = [s for s in valid if s["condition"] not in PHASE3_CONDITIONS]
     plot_names = []
 
     # RSSI versus distance.
-    if valid:
+    if valid_polar:
         fig, ax = plt.subplots(figsize=(7, 4.5))
-        for condition in sorted({summary["condition"] for summary in valid}):
-            group = [s for s in valid if s["condition"] == condition
+        for condition in sorted({s["condition"] for s in valid_polar}):
+            group = [s for s in valid_polar if s["condition"] == condition
                      and s["rssi"]["mean"] is not None]
             ax.scatter([s["distance_m"] for s in group],
                        [s["rssi"]["mean"] for s in group],
@@ -571,8 +888,8 @@ def make_plots(summaries: list[dict], positions: list[dict],
         if rssi_baseline.get("available"):
             model = rssi_baseline["model"]
             distances = np.linspace(
-                min(s["distance_m"] for s in valid),
-                max(s["distance_m"] for s in valid), 100)
+                min(s["distance_m"] for s in valid_polar),
+                max(s["distance_m"] for s in valid_polar), 100)
             rssi = model["intercept_dbm_at_1m"] + model["slope"] * np.log10(distances)
             ax.plot(distances, rssi, linestyle="--", label="log-distance fit")
         ax.set_xlabel("Transmitter distance (m)")
@@ -587,11 +904,11 @@ def make_plots(summaries: list[dict], positions: list[dict],
         plot_names.append(name)
 
     # RSSI versus angle.
-    angles = {summary["angle_deg"] for summary in valid}
+    angles = {summary["angle_deg"] for summary in valid_polar}
     if len(angles) > 1:
         fig, ax = plt.subplots(figsize=(7, 4.5))
-        for condition in sorted({summary["condition"] for summary in valid}):
-            group = [s for s in valid if s["condition"] == condition
+        for condition in sorted({s["condition"] for s in valid_polar}):
+            group = [s for s in valid_polar if s["condition"] == condition
                      and s["rssi"]["mean"] is not None]
             ax.scatter([s["angle_deg"] for s in group],
                        [s["rssi"]["mean"] for s in group],
@@ -624,11 +941,23 @@ def make_plots(summaries: list[dict], positions: list[dict],
                          if s["condition"] == "with_obstacle"]
         if with_obstacle:
             selected.append(with_obstacle[0])
+        for condition in ("phase3_control", "phase3_mixed_objects"):
+            group = [s for s in profile_captures
+                     if s["condition"] == condition]
+            if group:
+                # Representative capture nearest the receiver reference.
+                selected.append(min(group, key=lambda s: abs(s["x_m"])))
 
         fig, axes = plt.subplots(2, 1, figsize=(8, 6), sharex=True)
         for summary in selected:
-            label = (f"{summary['condition'].replace('_', ' ')}, "
-                     f"{summary['distance_m']:.0f} m, {summary['angle_deg']:.0f}°")
+            if summary["condition"] in PHASE3_CONDITIONS:
+                label = (f"{summary['condition'].replace('_', ' ')}, "
+                         f"TX x={summary['x_m']:+.1f} m, "
+                         f"RX x={summary['receiver_x_m']:+.1f} m")
+            else:
+                label = (f"{summary['condition'].replace('_', ' ')}, "
+                         f"{summary['distance_m']:.0f} m, "
+                         f"{summary['angle_deg']:.0f}°")
             amplitude = np.asarray(summary["_amplitude_profile"], dtype=float)
             phase = np.unwrap(np.asarray(summary["_phase_profile"], dtype=float))
             axes[0].plot(amplitude, label=label)
@@ -649,8 +978,11 @@ def make_plots(summaries: list[dict], positions: list[dict],
     # Repeatability by position.
     if positions:
         labels = [
-            f"{row['condition'].replace('_obstacle', '')}\n"
-            f"{row['distance_m']:.0f}m/{row['angle_deg']:.0f}°"
+            (f"{row['condition'].replace('phase3_', 'p3 ')}\n"
+             f"TX {row['x_m']:+.1f}/RX {row.get('receiver_x_m', 0.0):+.1f}m"
+             if row["condition"] in PHASE3_CONDITIONS else
+             f"{row['condition'].replace('_obstacle', '')}\n"
+             f"{row['distance_m']:.0f}m/{row['angle_deg']:.0f}°")
             for row in positions
         ]
         fig, ax = plt.subplots(figsize=(max(7, len(positions) * 0.55), 4.5))
@@ -684,6 +1016,59 @@ def make_plots(summaries: list[dict], positions: list[dict],
         plt.close(fig)
         plot_names.append(name)
 
+    # Phase 3: RSSI along the transmitter X line per condition/receiver
+    # position, and the matched RSSI deltas.
+    phase3_positions = [row for row in positions
+                        if row["condition"] in PHASE3_CONDITIONS
+                        and row["rssi_mean_dbm"] is not None]
+    if phase3_positions:
+        fig, axes = plt.subplots(2, 1, figsize=(7, 6), sharex=True)
+        series = sorted({(row["condition"], row.get("receiver_x_m", 0.0))
+                         for row in phase3_positions})
+        for condition, rx_x in series:
+            group = sorted(
+                (row for row in phase3_positions
+                 if row["condition"] == condition
+                 and row.get("receiver_x_m", 0.0) == rx_x),
+                key=lambda row: row["x_m"])
+            axes[0].plot(
+                [row["x_m"] for row in group],
+                [row["rssi_mean_dbm"] for row in group],
+                marker="o",
+                label=f"{condition.replace('_', ' ')}, RX x={rx_x:+.1f} m")
+        axes[0].set_ylabel("Mean RSSI (dBm)")
+        axes[0].set_title("Phase 3 RSSI versus transmitter X position")
+        axes[0].grid(True, alpha=0.3)
+        axes[0].legend(fontsize=8)
+
+        delta_series = []
+        if phase3:
+            if phase3.get("control_vs_mixed"):
+                delta_series.append((
+                    "mixed - control (same RX)",
+                    phase3["control_vs_mixed"]))
+            if phase3.get("receiver_position"):
+                delta_series.append((
+                    "second RX position - reference RX",
+                    phase3["receiver_position"]))
+        for label, rows in delta_series:
+            rows = sorted(rows, key=lambda row: row["tx_x_m"])
+            axes[1].plot(
+                [row["tx_x_m"] for row in rows],
+                [row["rssi_delta_db"] for row in rows],
+                marker="o", label=label)
+        axes[1].axhline(0, color="black", linewidth=0.8)
+        axes[1].set_xlabel("Transmitter X position (m)")
+        axes[1].set_ylabel("Matched RSSI delta (dB)")
+        axes[1].grid(True, alpha=0.3)
+        if delta_series:
+            axes[1].legend(fontsize=8)
+        fig.tight_layout()
+        name = "phase3_comparison.png"
+        fig.savefig(output_dir / name, dpi=200)
+        plt.close(fig)
+        plot_names.append(name)
+
     return plot_names
 
 
@@ -697,7 +1082,8 @@ def fmt(value, digits=2):
 
 def write_report(path: Path, validation: dict, positions: list[dict],
                  rssi_baseline: dict, fingerprint: dict,
-                 obstacle_rows: list[dict], plot_names: list[str]) -> None:
+                 obstacle_rows: list[dict], plot_names: list[str],
+                 phase3: Optional[dict] = None) -> None:
     lines = [
         "# ESP32-C6 CSI Analysis Report",
         "",
@@ -712,6 +1098,9 @@ def write_report(path: Path, validation: dict, positions: list[dict],
         f"{validation['invalid_capture_count']} invalid)",
         f"- Total packets: {validation['total_packets']}",
         f"- Conditions: {validation['conditions']}",
+        f"- Phases: {validation.get('phases', {})}",
+        f"- Receiver X positions (m): "
+        f"{validation.get('receiver_x_positions_m', [0.0])}",
         f"- Packet channels: {validation['packet_channels']}",
         f"- CSI length modes: {validation['csi_length_modes']}",
         "",
@@ -726,14 +1115,16 @@ def write_report(path: Path, validation: dict, positions: list[dict],
         "",
         "## Position summary",
         "",
-        "| Condition | Distance (m) | Angle (°) | Captures | Packets | "
-        "Mean RSSI (dBm) | RSSI repeat SD (dB) | Mean CSI amplitude |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Condition | Distance (m) | Angle (°) | TX x (m) | RX x (m) | "
+        "Captures | Packets | Mean RSSI (dBm) | RSSI repeat SD (dB) | "
+        "Mean CSI amplitude |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for row in positions:
         lines.append(
             f"| {row['condition']} | {fmt(row['distance_m'], 1)} | "
-            f"{fmt(row['angle_deg'], 0)} | {row['captures']} | "
+            f"{fmt(row['angle_deg'], 0)} | {fmt(row['x_m'], 1)} | "
+            f"{fmt(row.get('receiver_x_m', 0.0), 1)} | {row['captures']} | "
             f"{row['total_packets']} | {fmt(row['rssi_mean_dbm'], 1)} | "
             f"{fmt(row['rssi_repeat_std_db'])} | "
             f"{fmt(row['mean_csi_amplitude'], 1)} |"
@@ -772,6 +1163,8 @@ def write_report(path: Path, validation: dict, positions: list[dict],
                 f"- Angle MAE: {fmt(result['angle_error_deg']['mae'], 1)}°",
                 f"- Distance MAE: {fmt(result['distance_error_m']['mae'])} m",
                 f"- Position MAE: {fmt(result['position_error_m']['mae'])} m",
+                f"- Transmitter X MAE: "
+                f"{fmt(result.get('tx_x_error_m', {}).get('mae'))} m",
                 f"- Position p90 error: {fmt(result['position_error_m']['p90'])} m",
                 "",
                 result["note"],
@@ -796,6 +1189,77 @@ def write_report(path: Path, validation: dict, positions: list[dict],
     else:
         lines.append("No matched without-/with-obstacle positions yet.")
 
+
+    lines.extend(["", "## Phase 3 mixed-object comparison", ""])
+    if not phase3 or (not phase3.get("rows")
+                      and not phase3.get("tx_x_positions_m")):
+        lines.append(
+            "No Phase 3 captures (phase3_control / phase3_mixed_objects) "
+            "in this dataset yet.")
+    else:
+        lines.extend([
+            f"- Transmitter X positions (m): "
+            f"{phase3.get('tx_x_positions_m', [])}",
+            f"- Receiver X positions (m): "
+            f"{phase3.get('receiver_x_positions_m', [])}",
+            f"- Vertical separation (m): "
+            f"{phase3.get('vertical_separations_m', [])}",
+            f"- Captures by condition/receiver: "
+            f"{phase3.get('captures_by_condition_receiver', {})}",
+            "",
+        ])
+        for title, key, intro in (
+            ("Control vs mixed objects (matched TX X, same receiver)",
+             "control_vs_mixed",
+             "Delta is mixed-object minus uncovered control at the same "
+             "transmitter X and receiver position."),
+            ("Second receiver position (matched TX X, same condition)",
+             "receiver_position",
+             "Delta is the shifted receiver position minus the reference "
+             "receiver position for the same condition and transmitter X. "
+             "Per protocol there is no control line at the shifted "
+             "position, so this does not isolate the obstruction effect "
+             "there."),
+        ):
+            lines.extend([f"### {title}", "", intro, ""])
+            rows = phase3.get(key, [])
+            if not rows:
+                lines.extend(["No matched positions yet.", ""])
+                continue
+            lines.extend([
+                "| TX x (m) | RX x ref → comp (m) | RSSI ref (dBm) | "
+                "RSSI comp (dBm) | Delta (dB) | Amplitude ratio | "
+                "Packets/capture ref → comp | Packet yield ratio |",
+                "|---:|---|---:|---:|---:|---:|---|---:|",
+            ])
+            for row in rows:
+                lines.append(
+                    f"| {fmt(row['tx_x_m'], 1)} | "
+                    f"{fmt(row['reference_receiver_x_m'], 1)} → "
+                    f"{fmt(row['comparison_receiver_x_m'], 1)} | "
+                    f"{fmt(row['rssi_reference_dbm'], 1)} | "
+                    f"{fmt(row['rssi_comparison_dbm'], 1)} | "
+                    f"{fmt(row['rssi_delta_db'], 1)} | "
+                    f"{fmt(row['amplitude_ratio'])} | "
+                    f"{fmt(row['packets_per_capture_reference'], 0)} → "
+                    f"{fmt(row['packets_per_capture_comparison'], 0)} | "
+                    f"{fmt(row['packet_yield_ratio'])} |"
+                )
+            aggregate = phase3.get("aggregate", {}).get(key, {})
+            if aggregate.get("matched_positions"):
+                lines.extend([
+                    "",
+                    f"Mean over {aggregate['matched_positions']} matched "
+                    f"positions: RSSI delta "
+                    f"{fmt(aggregate['rssi_delta_db']['mean'], 1)} dB, "
+                    f"amplitude ratio "
+                    f"{fmt(aggregate['amplitude_ratio']['mean'])}, "
+                    f"packet-count ratio "
+                    f"{fmt(aggregate['packet_count_ratio']['mean'])}.",
+                    "",
+                ])
+        lines.extend([phase3.get("note", PHASE3_CLAIM_BOUNDARY), ""])
+
     lines.extend(["", "## Figures", ""])
     if plot_names:
         for name in plot_names:
@@ -809,6 +1273,7 @@ def write_report(path: Path, validation: dict, positions: list[dict],
         "",
         "Use these results as preliminary indoor evidence for CSI acquisition, "
         "repeatability, direction/distance sensitivity, and obstruction effects. "
+        + PHASE3_CLAIM_BOUNDARY + " "
         "Do not claim accurate 3D localization, centimetre-level accuracy, or "
         "validated through-rubble performance from this dataset.",
         "",
@@ -825,8 +1290,10 @@ def run_analysis(data_dir: Path, output_dir: Path) -> dict:
     rssi_baseline = rssi_distance_baseline(summaries)
     fingerprint = fingerprint_baseline(summaries)
     obstacle_rows = obstacle_comparison(positions)
+    phase3 = phase3_comparison(positions, summaries)
     plot_names = make_plots(
-        summaries, positions, obstacle_rows, rssi_baseline, output_dir)
+        summaries, positions, obstacle_rows, rssi_baseline, output_dir,
+        phase3=phase3)
 
     capture_rows = []
     for summary in summaries:
@@ -838,9 +1305,14 @@ def run_analysis(data_dir: Path, output_dir: Path) -> dict:
         capture_rows.append(row)
 
     write_csv(output_dir / "capture_summary.csv", capture_rows, [
-        "capture_id", "session_id", "grid", "condition", "repeat",
-        "distance_m", "angle_deg", "x_m", "y_m", "valid", "packet_count",
-        "usable_csi_packets", "csi_length_mode", "rssi_mean_dbm",
+        "capture_id", "protocol_version", "session_id", "grid", "condition",
+        "phase", "repeat",
+        "distance_m", "angle_deg", "x_m", "y_m", "receiver_x_m",
+        "vertical_separation_m", "capture_duration_s",
+        "valid", "packet_count",
+        "usable_csi_packets", "usable_fraction", "expected_packets",
+        "packet_yield", "usable_packet_yield",
+        "csi_length_mode", "rssi_mean_dbm",
         "rssi_median_dbm", "rssi_std_db", "noise_floor_mean_dbm",
         "mean_csi_amplitude", "packet_amplitude_std",
         "first_word_invalid_packets", "truncated_packets",
@@ -848,14 +1320,31 @@ def run_analysis(data_dir: Path, output_dir: Path) -> dict:
         "disturbance_notes", "raw_data_file",
     ])
     write_csv(output_dir / "position_summary.csv", positions, [
-        "condition", "distance_m", "angle_deg", "x_m", "y_m", "captures",
-        "valid_captures", "total_packets", "rssi_mean_dbm",
+        "condition", "phase", "distance_m", "angle_deg", "x_m", "y_m",
+        "receiver_x_m", "vertical_separation_m", "captures",
+        "valid_captures", "total_packets", "total_usable_csi_packets",
+        "mean_packets_per_capture", "mean_usable_packets_per_capture",
+        "usable_fraction", "mean_packet_yield", "rssi_mean_dbm",
         "rssi_repeat_std_db", "mean_csi_amplitude", "amplitude_repeat_cv",
     ])
     write_csv(output_dir / "obstacle_comparison.csv", obstacle_rows, [
-        "distance_m", "angle_deg", "x_m", "y_m", "rssi_without_dbm",
+        "distance_m", "angle_deg", "x_m", "y_m", "receiver_x_m",
+        "rssi_without_dbm",
         "rssi_with_dbm", "rssi_delta_db", "amplitude_without",
         "amplitude_with", "amplitude_ratio",
+    ])
+    write_csv(output_dir / "phase3_comparison.csv", phase3["rows"], [
+        "comparison_type", "tx_x_m", "tx_y_m", "vertical_separation_m",
+        "reference_condition", "comparison_condition",
+        "reference_receiver_x_m", "comparison_receiver_x_m",
+        "reference_captures", "comparison_captures",
+        "rssi_reference_dbm", "rssi_comparison_dbm", "rssi_delta_db",
+        "amplitude_reference", "amplitude_comparison", "amplitude_ratio",
+        "packets_per_capture_reference", "packets_per_capture_comparison",
+        "packet_count_ratio", "packet_yield_reference",
+        "packet_yield_comparison", "packet_yield_ratio",
+        "usable_fraction_reference", "usable_fraction_comparison",
+        "usable_fraction_delta",
     ])
 
     result = {
@@ -864,13 +1353,14 @@ def run_analysis(data_dir: Path, output_dir: Path) -> dict:
         "rssi_distance_baseline": rssi_baseline,
         "csi_fingerprint_baseline": fingerprint,
         "obstacle_comparison": obstacle_rows,
+        "phase3_comparison": phase3,
         "plots": plot_names,
     }
     (output_dir / "summary.json").write_text(
         json.dumps(result, indent=2), encoding="utf-8")
     write_report(
         output_dir / "report.md", validation, positions, rssi_baseline,
-        fingerprint, obstacle_rows, plot_names)
+        fingerprint, obstacle_rows, plot_names, phase3=phase3)
     return result
 
 

@@ -93,6 +93,12 @@ python tools/csi_logger.py --simulate --output-dir data/test \
 
 This creates one simulated raw CSV file and `metadata.csv` in `data/test/`.
 
+Test a simulated Phase 3 mixed-object capture:
+
+```bash
+python tools/csi_logger.py --simulate --output-dir data/test   --condition phase3_mixed_objects --x -0.5 --receiver-x 1.0   --vertical-separation 1.0
+```
+
 ## 4. Collect real data
 
 Example for polar Grid A:
@@ -111,10 +117,15 @@ python tools/csi_logger.py --port PORT --output-dir data/raw \
 
 The logger asks for session information once. For every capture it asks for:
 
-- Condition: `without_obstacle` or `with_obstacle`
+- Condition: `without_obstacle`, `with_obstacle`, `phase3_control`, or
+  `phase3_mixed_objects`
 - Repeat number
-- Distance and angle, or X/Y position
-- Obstruction details for the first obstructed capture
+- Distance and angle, or X/Y position (Phases 1 and 2)
+- For Phase 3: transmitter X position on the single line, receiver X
+  position, and vertical separation
+- Obstruction details for obstructed captures; for
+  `phase3_mixed_objects`, the mixed objects used, layer thickness,
+  coverage dimensions, and coverage position
 - Disturbance notes after the capture
 
 It then waits 5 seconds for settling and captures for 20 seconds. A capture is
@@ -130,7 +141,38 @@ Useful options:
 --channel 6         Expected fixed Wi-Fi channel
 --bssid MAC         Expected transmitter BSSID/MAC
 --once              Record one capture using command-line position values
+--condition         without_obstacle | with_obstacle | phase3_control |
+                    phase3_mixed_objects
+--receiver-x        Phase 3 receiver X position in metres (default 0)
+--vertical-separation
+                    Phase 3 vertical separation in metres (default 1.0)
 ```
+
+### Phase 3 exact steps
+
+1. Mount the receiver above the measurement line, facing downward as far as
+   practical. Fix its support and tape the USB cable so it cannot pull.
+2. Mark the transmitter line on the floor: `-1, -0.5, 0, +0.5, +1 m` along
+   X. No XY grid is used.
+3. Set the vertical separation (nominally 1.0 m) and keep it unchanged.
+4. Start the logger as above. For every Phase 3 capture select condition
+   `phase3_control` or `phase3_mixed_objects`, then enter repeat number,
+   transmitter X, receiver X, and vertical separation when prompted.
+5. Control line first: receiver X `0`, transmitter uncovered, 3 repeats at
+   each of the five X positions (15 captures).
+6. Build the mixed-object arrangement over the transmitter position area.
+   Photograph it from above and from the side. Do not rebuild it afterwards.
+7. Mixed-object line: receiver X `0`, same five positions, 3 repeats each
+   (15 captures). Enter the mixed objects, layer thickness, coverage
+   dimensions, and coverage position when prompted.
+8. Move only the receiver to X `+1 m`, keeping height, orientation, and the
+   mixed-object arrangement unchanged. Repeat the mixed-object line
+   (15 captures).
+9. For every capture: place the transmitter, move clear of the path, wait
+   the 5-second settling period, stay clear for the 20-second capture, check
+   at least 200 valid packets, and enter disturbance notes honestly.
+10. Type `q` at the condition prompt to finish. Send the complete
+    `data/raw` folder and setup photos.
 
 ## 5. Output files
 
@@ -153,8 +195,18 @@ Each row is one received CSI packet and includes:
 - Reported dropped-packet count
 
 `metadata.csv` contains one row per capture with the position, condition,
-repeat, transmitter details, channel, packet counts, obstruction details,
-validity, and disturbance notes.
+phase (`phase1`/`phase2`/`phase3`, derived from the condition), repeat,
+transmitter details, channel, packet counts, obstruction details, validity,
+and disturbance notes. Phase 3 rows also record `receiver_x_m` and
+`vertical_separation_m`. Phase 3 filenames include both positions, for
+example:
+
+```text
+20261218_session01_phase3_mixed_objects_x-0p5_y+0p0_rx+1p0_r01.csv
+```
+
+Older `metadata.csv` files are migrated automatically to the current header
+when a new capture is appended; existing rows are preserved.
 
 ## 6. Smoke test before the full dataset
 
@@ -172,8 +224,10 @@ Do not start the full 25-position collection until the smoke test passes.
 ## Limitations
 
 - The ESP32-C6 board has one receive chain and uses its inbuilt antenna in this
-  setup. It cannot validate simultaneous multi-antenna phase measurements or
-  the final metasurface antenna.
+  setup. It cannot validate simultaneous multi-antenna phase measurements, the
+  D11 metasurface states (W01-W08), or the final metasurface antenna. Phase 3
+  evaluates acquisition, mixed-object obstruction effect, and two-position
+  fusion only.
 - CSI amplitude and phase must be recalibrated on the final receiver and
   antenna.
 - The firmware has been prepared against the ESP-IDF v5.x ESP32-C6 CSI API,

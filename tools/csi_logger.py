@@ -21,11 +21,30 @@ from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
 
-PROTOCOL_VERSION = "1.2"
+PROTOCOL_VERSION = "1.3"
 DEFAULT_BAUD = 921600
 DEFAULT_DURATION_S = 20.0
 DEFAULT_SETTLE_S = 5.0
 MIN_VALID_PACKETS = 200
+
+CONDITIONS = [
+    "without_obstacle",
+    "with_obstacle",
+    "phase3_control",
+    "phase3_mixed_objects",
+]
+PHASE_BY_CONDITION = {
+    "without_obstacle": "phase1",
+    "with_obstacle": "phase2",
+    "phase3_control": "phase3",
+    "phase3_mixed_objects": "phase3",
+}
+PHASE3_CONDITIONS = {"phase3_control", "phase3_mixed_objects"}
+OBSTRUCTED_CONDITIONS = {"with_obstacle", "phase3_mixed_objects"}
+
+
+def phase_for_condition(condition: str) -> str:
+    return PHASE_BY_CONDITION.get(condition, "")
 
 PACKET_FIELDS = [
     "capture_id",
@@ -61,6 +80,7 @@ METADATA_FIELDS = [
     "timezone",
     "grid",
     "condition",
+    "phase",
     "repeat",
     "distance_m",
     "angle_deg",
@@ -68,6 +88,8 @@ METADATA_FIELDS = [
     "y_m",
     "actual_x_m",
     "actual_y_m",
+    "receiver_x_m",
+    "vertical_separation_m",
     "receiver_height_m",
     "transmitter_height_m",
     "receiver_orientation",
@@ -105,6 +127,12 @@ class CaptureSpec:
     angle_deg: Optional[float] = None
     x_m: Optional[float] = None
     y_m: Optional[float] = None
+    receiver_x_m: Optional[float] = None
+    vertical_separation_m: Optional[float] = None
+
+    @property
+    def phase(self) -> str:
+        return phase_for_condition(self.condition)
 
     @property
     def coordinates(self) -> tuple[float, float]:
@@ -205,6 +233,12 @@ def capture_filename(spec: CaptureSpec, when: Optional[datetime] = None) -> str:
         )
     else:
         raise ValueError(f"Unknown grid: {spec.grid}")
+    if spec.condition in PHASE3_CONDITIONS:
+        receiver_x = spec.receiver_x_m if spec.receiver_x_m is not None else 0.0
+        rx_sign = "+" if receiver_x >= 0 else "-"
+        position += (
+            f"_rx{rx_sign}{format_number_for_filename(abs(receiver_x))}"
+        )
     return (
         f"{date}_{spec.session_id}_{condition}_{position}_r{spec.repeat:02d}.csv"
     )
@@ -304,6 +338,7 @@ def write_capture(
         "timezone": str(result.started_at.astimezone().tzinfo or ""),
         "grid": result.spec.grid,
         "condition": result.spec.condition,
+        "phase": result.spec.phase,
         "repeat": result.spec.repeat,
         "distance_m": f"{distance_m:.3f}",
         "angle_deg": f"{angle_deg:.2f}",
@@ -311,6 +346,14 @@ def write_capture(
         "y_m": f"{y_m:.3f}",
         "actual_x_m": f"{x_m:.3f}",
         "actual_y_m": f"{y_m:.3f}",
+        "receiver_x_m": (
+            f"{result.spec.receiver_x_m:.3f}"
+            if result.spec.receiver_x_m is not None else ""
+        ),
+        "vertical_separation_m": (
+            f"{result.spec.vertical_separation_m:.3f}"
+            if result.spec.vertical_separation_m is not None else ""
+        ),
         "receiver_height_m": config.receiver_height_m,
         "transmitter_height_m": config.transmitter_height_m,
         "receiver_orientation": config.receiver_orientation,
@@ -329,19 +372,19 @@ def write_capture(
         "dropped_packets_reported": result.dropped_packets_reported,
         "obstruction_material": (
             config.obstruction_material
-            if result.spec.condition == "with_obstacle" else ""
+            if result.spec.condition in OBSTRUCTED_CONDITIONS else ""
         ),
         "obstruction_thickness": (
             config.obstruction_thickness
-            if result.spec.condition == "with_obstacle" else ""
+            if result.spec.condition in OBSTRUCTED_CONDITIONS else ""
         ),
         "obstruction_dimensions": (
             config.obstruction_dimensions
-            if result.spec.condition == "with_obstacle" else ""
+            if result.spec.condition in OBSTRUCTED_CONDITIONS else ""
         ),
         "obstruction_position": (
             config.obstruction_position
-            if result.spec.condition == "with_obstacle" else ""
+            if result.spec.condition in OBSTRUCTED_CONDITIONS else ""
         ),
         "raw_data_file": filename,
         "valid": str(result.is_valid).lower(),
@@ -350,6 +393,20 @@ def write_capture(
     }
 
     metadata_path = output_dir / "metadata.csv"
+    if metadata_path.exists():
+        with metadata_path.open(newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            existing_fields = reader.fieldnames or []
+            if existing_fields != METADATA_FIELDS:
+                existing_rows = list(reader)
+                with metadata_path.open("w", newline="", encoding="utf-8") as out:
+                    migration_writer = csv.DictWriter(
+                        out, fieldnames=METADATA_FIELDS, extrasaction="ignore")
+                    migration_writer.writeheader()
+                    for row in existing_rows:
+                        row.setdefault(
+                            "phase", phase_for_condition(row.get("condition", "")))
+                        migration_writer.writerow(row)
     write_header = not metadata_path.exists()
     with metadata_path.open("a", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=METADATA_FIELDS)
@@ -456,6 +513,13 @@ def build_session_config(args: argparse.Namespace) -> SessionConfig:
         config.bssid = config.bssid or "aa:bb:cc:dd:ee:ff"
         config.channel = config.channel or 6
         config.transmitter_model = config.transmitter_model or "simulated transmitter"
+        config.obstruction_material = (
+            config.obstruction_material or "simulated mixed objects")
+        config.obstruction_thickness = (
+            config.obstruction_thickness or "simulated")
+        config.obstruction_dimensions = (
+            config.obstruction_dimensions or "simulated")
+        config.obstruction_position = "covering transmitter (simulated)"
         return config
 
     print("\nSession setup")
@@ -479,14 +543,28 @@ def prompt_capture_spec(config: SessionConfig) -> Optional[CaptureSpec]:
     print("\nNext capture (type q at condition to finish)")
     while True:
         condition = prompt_text(
-            "Condition: without_obstacle or with_obstacle", "without_obstacle")
+            "Condition: without_obstacle, with_obstacle, "
+            "phase3_control or phase3_mixed_objects",
+            "without_obstacle")
         if condition.lower() in {"q", "quit", "exit"}:
             return None
-        if condition in {"without_obstacle", "with_obstacle"}:
+        if condition in CONDITIONS:
             break
-        print("Enter without_obstacle or with_obstacle.")
+        print("Enter one of: " + ", ".join(CONDITIONS) + ".")
 
-    if condition == "with_obstacle" and not config.obstruction_material:
+    if condition == "phase3_mixed_objects":
+        config.obstruction_material = prompt_text(
+            "Mixed objects (materials/objects used)",
+            config.obstruction_material)
+        config.obstruction_thickness = prompt_text(
+            "Mixed-object layer thickness", config.obstruction_thickness)
+        config.obstruction_dimensions = prompt_text(
+            "Mixed-object coverage dimensions",
+            config.obstruction_dimensions)
+        config.obstruction_position = prompt_text(
+            "Mixed-object position/coverage",
+            "covering transmitter, fixed arrangement")
+    elif condition == "with_obstacle" and not config.obstruction_material:
         config.obstruction_material = prompt_text("Obstruction material")
         config.obstruction_thickness = prompt_text("Obstruction thickness")
         config.obstruction_dimensions = prompt_text("Obstruction dimensions")
@@ -494,6 +572,22 @@ def prompt_capture_spec(config: SessionConfig) -> Optional[CaptureSpec]:
             "Obstruction position", config.obstruction_position)
 
     repeat = prompt_int("Repeat number", 1)
+    if condition in PHASE3_CONDITIONS:
+        transmitter_x = prompt_float(
+            "Transmitter X position (m; single line, no XY grid)", 0.0)
+        receiver_x = prompt_float("Receiver X position (m)", 0.0)
+        vertical_separation = prompt_float(
+            "Vertical separation receiver-to-transmitter (m)", 1.0)
+        return CaptureSpec(
+            session_id=config.session_id,
+            grid="cartesian",
+            condition=condition,
+            repeat=repeat,
+            x_m=transmitter_x,
+            y_m=0.0,
+            receiver_x_m=receiver_x,
+            vertical_separation_m=vertical_separation,
+        )
     if config.grid == "polar":
         distance = prompt_float("Distance (m)", 3.0)
         angle = prompt_float("Angle (degrees; + is receiver right)", 0.0)
@@ -570,8 +664,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--once", action="store_true",
                         help="Record one capture and exit")
     parser.add_argument("--condition",
-                        choices=["without_obstacle", "with_obstacle"],
+                        choices=CONDITIONS,
                         default="without_obstacle")
+    parser.add_argument("--receiver-x", type=float, default=0.0,
+                        help="Phase 3 receiver X position in metres")
+    parser.add_argument("--vertical-separation", type=float, default=1.0,
+                        help="Phase 3 vertical separation in metres")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--distance", type=float, default=3.0)
     parser.add_argument("--angle", type=float, default=0.0)
@@ -592,15 +690,24 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     while True:
         if args.once or args.simulate or args.input_file:
+            is_phase3 = args.condition in PHASE3_CONDITIONS
             spec = CaptureSpec(
                 session_id=config.session_id,
-                grid=config.grid,
+                grid="cartesian" if is_phase3 else config.grid,
                 condition=args.condition,
                 repeat=args.repeat,
-                distance_m=args.distance if config.grid == "polar" else None,
-                angle_deg=args.angle if config.grid == "polar" else None,
-                x_m=args.x if config.grid == "cartesian" else None,
-                y_m=args.y if config.grid == "cartesian" else None,
+                distance_m=(
+                    args.distance
+                    if config.grid == "polar" and not is_phase3 else None),
+                angle_deg=(
+                    args.angle
+                    if config.grid == "polar" and not is_phase3 else None),
+                x_m=args.x if config.grid == "cartesian" or is_phase3 else None,
+                y_m=0.0 if is_phase3 else (
+                    args.y if config.grid == "cartesian" else None),
+                receiver_x_m=args.receiver_x if is_phase3 else None,
+                vertical_separation_m=(
+                    args.vertical_separation if is_phase3 else None),
             )
         else:
             spec = prompt_capture_spec(config)
